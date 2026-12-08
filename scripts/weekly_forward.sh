@@ -29,6 +29,7 @@ STAMP=$(date +%Y%m%d)
   if [ "$(date +%d)" -le 7 ]; then
     echo "== monthly: refresh the US v9 model and record new picks"
     .venv/bin/python scripts/us_v9_serve.py
+    .venv/bin/python scripts/api_keys.py fetch --only KIPRIS_API_KEY  # 106: KR patents, 1,000 calls a month (resumes)
   fi
   echo "== done $(date)"
 } >> "$LOG_DIR/weekly_$STAMP.log" 2>&1

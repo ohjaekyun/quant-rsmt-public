@@ -5,6 +5,7 @@ Sources (verified live 2026-09-25, docs/sources/pit/us-universe.json):
   a spell ends on the FIRST day out. fja lags real changes by weeks and uses ~2019 tickers before 2019.
 - Wikipedia 'List of S&P 500 companies' (current table, with CIK) and 'Historical components of the S&P 500'
   (the changes table moved there on 2026-08-11). Changes dated after fja's last row are applied on top of fja.
+  A pure ticker change has no row there: ``follow_renames`` picks it up from the current table + SEC ticker history.
 - ``MANUAL_PATCHES``: fja errors found by the independent verification and while porting (TYC, ACE and Allergan Inc.
   missing because two issuers shared one back-filled ticker; JCI/CB/IR/FOXA/FOX/AGN covering two issuers in one
   spell; the CCEP duplicate). Each patch is guarded and reported.
@@ -15,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from urllib.parse import quote, unquote
 
@@ -212,6 +214,61 @@ def patch_spells(
             row.update(ticker=r["add_t"], start=r["date"], end=pd.NaT, cik=np.nan, patch="")
             sp = pd.concat([sp, pd.DataFrame([row])], ignore_index=True)
         applied.append(f"{r['date'].date()} +{r['add_t']} -{r['rem_t']}")
+    sp["start"] = pd.to_datetime(sp["start"])
+    sp["end"] = pd.to_datetime(sp["end"])
+    return sp.sort_values(["ticker", "start"], ignore_index=True), applied, warnings
+
+
+def follow_renames(
+    spells: pd.DataFrame, current: pd.DataFrame, pairs: pd.DataFrame, today: pd.Timestamp
+) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """Ticker changes after fja's last row that Wikipedia shows only in its current table (no add/remove row).
+
+    An open spell whose ticker left the current table is matched to a current-table ticker with no open spell when
+    the SEC ticker history (``us_cik.sec_ticker_history``: ticker, cik, first_seen, last_seen) gave the old ticker
+    the new ticker's CIK during the spell, and the match is one-to-one. The old spell then ends and the new ticker
+    starts on the same day, exactly what fja records for a rename, so ``removal_events`` sees ``rename_to`` and the
+    CIK / price resolution follow the usual rename path. The day is the new pair's first SEC sighting (monthly
+    captures: up to a month late), which only decides the ticker shown for those days - the entity is the same CIK.
+    Returns (spells, applied, warnings)."""
+    sp = spells.copy()
+    open_ = sp[sp["end"].isna()]
+    have = set(open_["ticker"].map(dash))
+    cur = current[current["cik"].notna()]
+    new_cik = {s: int(c) for s, c in zip(cur["sym"], cur["cik"], strict=False) if s not in have}
+    gone = open_[~open_["ticker"].map(dash).isin(set(current["sym"]))]
+    if gone.empty or not new_cik or pairs.empty:
+        return sp, [], []
+    pt = pairs.assign(tn=pairs["ticker"].map(dash))
+    cands: dict[int, list[str]] = {}
+    for i, s in gone.iterrows():
+        held = pt[(pt["tn"] == dash(s["ticker"])) & (pt["last_seen"] >= s["start"])]
+        ciks = set(held["cik"].astype(int))
+        cands[i] = sorted(n for n, c in new_cik.items() if c in ciks)
+    taken = Counter(n for v in cands.values() for n in v)
+    applied: list[str] = []
+    warnings: list[str] = []
+    rows = []
+    for i, names in cands.items():
+        old = sp.loc[i, "ticker"]
+        if not names:
+            continue
+        if len(names) > 1 or taken[names[0]] > 1:
+            warnings.append(f"티커 변경 후보가 여럿이라 따라가지 않음: {old} -> {names}")
+            continue
+        new = names[0]
+        seen = pt[(pt["tn"] == new) & (pt["cik"] == new_cik[new])]["first_seen"]
+        day = pd.Timestamp(seen.min() if len(seen) else today).normalize()
+        if not sp.loc[i, "start"] < day <= pd.Timestamp(today):
+            warnings.append(f"티커 변경 날짜({day.date()})가 구간 밖이라 따라가지 않음: {old} -> {new}")
+            continue
+        sp.loc[i, "end"] = day
+        row = {c: None for c in SPELL_COLUMNS}
+        row.update(ticker=new, start=day, end=pd.NaT, cik=np.nan, patch="")
+        rows.append(row)
+        applied.append(f"{day.date()} {old} -> {new} (CIK {new_cik[new]})")
+    if rows:
+        sp = pd.concat([sp, pd.DataFrame(rows)], ignore_index=True)
     sp["start"] = pd.to_datetime(sp["start"])
     sp["end"] = pd.to_datetime(sp["end"])
     return sp.sort_values(["ticker", "start"], ignore_index=True), applied, warnings

@@ -7442,6 +7442,77 @@
         "multiple_testing": "Benjamini–Hochberg(주 지표 5개, q = bh_q)"
       },
       "looks": []
+    },
+    {
+      "id": "FTH-20261115",
+      "kind": "forward",
+      "registered_at": "2026-11-15T20:51:33+09:00",
+      "start_date": "2026-11-15",
+      "markets": [
+        "KR",
+        "US"
+      ],
+      "config_digest": "8341f04476",
+      "code_fingerprint": "cd6f285c11ce9536",
+      "git_commit": "2a9978d1a2e9acbda6676101766e4d46fe80d436",
+      "git_dirty": true,
+      "allow_dirty": true,
+      "horizon_days": 20,
+      "hold_days": 60,
+      "primary_metrics": {
+        "min_dates_for_verdict": 12,
+        "bh_q": 0.1,
+        "non_overlap": "같은 종목의 예측이 20거래일 안에 여러 번 있으면 가장 이른 한 건만 판정 표본에 사용",
+        "date_unit": "시장별 예측 기준일(as_of) 횡단면",
+        "min_names_per_date": 5,
+        "bootstrap_draws": 2000,
+        "metrics": [
+          {
+            "key": "selection_ic",
+            "label": "종목 선택: 날짜별 μ_excess 순위 IC",
+            "rule": "날짜별 Spearman(mu_excess, y_e) 평균의 t ≥ 2",
+            "t_min": 2.0,
+            "p_value": "단측 t검정(자유도 날짜 수 − 1)"
+          },
+          {
+            "key": "direction_auc_gain",
+            "label": "방향: P(상승) 날짜 군집 AUC 개선(루트 쌍둥이 대비)",
+            "rule": "AUC(prob_up) − AUC(base_prob_up)의 날짜 블록 부트스트랩 5% 하한 > 0",
+            "lower_quantile": 0.05,
+            "p_value": "부트스트랩 개선 ≤ 0 비율(단측)"
+          },
+          {
+            "key": "risk_calibration",
+            "label": "리스크 보정: 80% 구간 적중률·VaR95 초과율",
+            "rule": "cover80 ∈ [0.75, 0.85] 그리고 exc95 ∈ [0.02, 0.08]",
+            "cover80_band": [
+              0.75,
+              0.85
+            ],
+            "exc95_band": [
+              0.02,
+              0.08
+            ],
+            "p_value": "날짜 군집 표준오차의 동등성 검정(TOST) 두 지표 중 큰 p"
+          },
+          {
+            "key": "signal_grade",
+            "label": "시그널 등급: Buy/Strong Buy − Hold/Sell 실현 초과수익",
+            "rule": "날짜별 평균 차이의 날짜 군집 t ≥ 2",
+            "t_min": 2.0,
+            "p_value": "단측 t검정(자유도 날짜 수 − 1)"
+          },
+          {
+            "key": "llm_pillar_ic",
+            "label": "LLM 필러: llm_pillar와 실현 초과수익의 순위 IC (LLM 실행 행만)",
+            "rule": "날짜별 Spearman(llm_pillar, y_e) 평균의 t ≥ 2",
+            "t_min": 2.0,
+            "p_value": "단측 t검정(자유도 날짜 수 − 1)"
+          }
+        ],
+        "multiple_testing": "Benjamini–Hochberg(주 지표 5개, q = bh_q)"
+      },
+      "looks": []
     }
   ],
   "attestations": [

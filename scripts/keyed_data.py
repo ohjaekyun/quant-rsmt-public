@@ -706,7 +706,15 @@ def _kipris_count(k: str, applicant: str, year: int) -> int | None:
         "pageNo": 1,
         "ServiceKey": k,
     }
-    r = requests.get(KIPRIS, params=params, timeout=60)
+    r = None
+    for attempt in range(4):  # the server resets connections now and then: wait and ask again
+        try:
+            r = requests.get(KIPRIS, params=params, timeout=60)
+            break
+        except requests.RequestException:
+            time.sleep(20 * (attempt + 1))
+    if r is None:
+        raise RuntimeError("KIPRIS connection failed 4 times")
     x = ElementTree.fromstring(r.content)
     code = (x.findtext(".//resultCode") or "").strip()
     if code not in ("", "00"):
@@ -728,37 +736,124 @@ def kipris_name(name: str) -> str | None:
     return n if len(n) >= 3 else None  # 2-letter names (e.g. "LG") would match every affiliate
 
 
-def kipris_fetch(settings, companies: dict[str, str], say: Say = _nosay, max_calls: int = 5000) -> dict:
-    """Patent registrations per applicant name and calendar year (cached; resumable; stops after max_calls)."""
+KIPRIS_MONTHLY_CAP = 950  # the free plan allows 1,000 calls a month; the rest is left for key checks
+KIPRIS_PAGE = 500
+
+
+def _kipris_page(k: str, applicant: str, page: int) -> tuple[int, list[str]]:
+    """(total count, register dates of this page) of the patents registered by ``applicant`` in KIPRIS_YEARS."""
+    params = {
+        "applicant": applicant,
+        "registerDate": f"{KIPRIS_YEARS[0]}0101~{KIPRIS_YEARS[-1]}1231",
+        "patent": "true",
+        "utility": "false",
+        "numOfRows": KIPRIS_PAGE,
+        "pageNo": page,
+        "ServiceKey": k,
+    }
+    r = None
+    for attempt in range(4):  # the server resets connections now and then: wait and ask again
+        try:
+            r = requests.get(KIPRIS, params=params, timeout=120)
+            break
+        except requests.RequestException:
+            time.sleep(20 * (attempt + 1))
+    if r is None:
+        raise RuntimeError("KIPRIS connection failed 4 times")
+    # read the three fields by pattern: some responses are not well-formed XML (stray characters in a title)
+    text = r.content.decode("utf-8", errors="replace")
+    m = re.search(r"<resultCode>\s*([^<\s]*)\s*</resultCode>", text)
+    code = m.group(1) if m else ""
+    if code not in ("", "00"):
+        msg = re.search(r"<resultMsg>([^<]*)</resultMsg>", text)
+        raise RuntimeError(f"KIPRIS {code} {msg.group(1) if msg else ''}")
+    tc = re.search(r"<totalCount>\s*(\d+)\s*</totalCount>", text)
+    if tc is None:
+        raise RuntimeError("KIPRIS response without totalCount")
+    return int(tc.group(1)), re.findall(r"<registerDate>\s*(\d{8})\s*</registerDate>", text)
+
+
+def kipris_fetch(settings, companies: dict[str, str], say: Say = _nosay, max_calls: int | None = None) -> dict:
+    """Patent registrations per applicant name and calendar year (cached; resumable month after month).
+
+    The free plan allows 1,000 calls a month (docs/MODELING.md 106), so one call returns up to 500 registrations of
+    all years with their dates and the years are counted here; an applicant with more pages than years is counted
+    with one call per year instead. Companies are visited in the order of a hash of their id, so a partly filled
+    cache is a random sample of the universe, not its first codes. A company is stored only when all its years are
+    known; calls made this month are kept in ``usage.json`` and the run stops at KIPRIS_MONTHLY_CAP.
+    """
+    import hashlib
+
     k = key("KIPRIS_API_KEY")
     if not k:
         return {"skipped": "KIPRIS_API_KEY 없음"}
-    p = root(settings, "kipris") / "counts.json"
+    d = root(settings, "kipris")
+    p, up = d / "counts.json", d / "usage.json"
     have = json.loads(p.read_text()) if p.exists() else {}
-    calls = 0
-    for ent, name in companies.items():
-        q = kipris_name(name)
-        if not q:
-            continue
-        rec = have.setdefault(ent, {"name": q, "years": {}})
-        for y in KIPRIS_YEARS:
-            if str(y) in rec["years"] or calls >= max_calls:
+    usage = json.loads(up.read_text()) if up.exists() else {}
+    month = f"{date.today():%Y-%m}"
+    budget = KIPRIS_MONTHLY_CAP - int(usage.get(month, 0))
+    if max_calls is not None:
+        budget = min(budget, max_calls)
+    years = [str(y) for y in KIPRIS_YEARS]
+    calls = done = 0
+    stopped = ""
+
+    def spend(n: int = 1) -> None:
+        nonlocal calls
+        calls += n
+        usage[month] = int(usage.get(month, 0)) + n
+        up.write_text(json.dumps(usage))
+        time.sleep(1.5)  # well under 60 requests / minute
+
+    todo = [
+        (e, kipris_name(n))
+        for e, n in sorted(companies.items(), key=lambda x: hashlib.sha1(x[0].encode()).hexdigest())  # noqa: S324
+        if kipris_name(n) and not all(y in have.get(e, {}).get("years", {}) for y in years)
+    ]
+    try:
+        for ent, q in todo:
+            if calls >= budget:
+                stopped = "monthly budget"
+                break
+            total, dates = _kipris_page(k, q, 1)
+            spend()
+            pages = -(-total // KIPRIS_PAGE)
+            extra = min(pages - 1, len(years)) if pages > 1 else 0
+            if calls + extra > budget:  # a large applicant that does not fit any more: next month
                 continue
-            rec["years"][str(y)] = _kipris_count(k, q, y)
-            calls += 1
-            if calls % 200 == 0:
-                p.write_text(json.dumps(have, ensure_ascii=False))
-                say(f"KIPRIS {calls}회 호출")
-            time.sleep(1.05)  # 60 requests / minute
+            cnt = dict.fromkeys(years, 0)
+            if pages <= 1 or pages - 1 <= len(years):
+                for pg in range(2, pages + 1):
+                    dates += _kipris_page(k, q, pg)[1]
+                    spend()
+                for x in dates:
+                    if x[:4] in cnt:
+                        cnt[x[:4]] += 1
+            else:
+                for y in years:
+                    cnt[y] = _kipris_count(k, q, int(y))
+                    spend()
+            have[ent] = {"name": q, "years": cnt, "total": total}
+            done += 1
+            p.write_text(json.dumps(have, ensure_ascii=False))
+            if done % 100 == 0:
+                say(f"KIPRIS {done}개 회사, {calls}회 호출")
+    except (RuntimeError, ElementTree.ParseError) as exc:  # quota / service error: keep what is stored, resume
+        stopped = _redact(str(exc), k)[:80]
     p.write_text(json.dumps(have, ensure_ascii=False))
     left = sum(
         1
         for e, n in companies.items()
-        if kipris_name(n)
-        for y in KIPRIS_YEARS
-        if str(y) not in have.get(e, {}).get("years", {})
+        if kipris_name(n) and not all(y in have.get(e, {}).get("years", {}) for y in years)
     )
-    return {"calls": calls, "remaining": left}
+    return {
+        "calls": calls,
+        "companies_done": done,
+        "companies_left": left,
+        "month_used": usage.get(month, 0),
+        "stopped": stopped,
+    }
 
 
 def kipris_counts(settings) -> dict[str, dict[int, int]]:

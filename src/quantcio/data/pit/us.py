@@ -62,6 +62,7 @@ log = logging.getLogger(__name__)
 BUILD_VERSION = (
     7  # 7: price frames carry the day's traded ``value`` (84.3); 6: open spells refreshed to the last session
 )
+CACHE_REV = 1  # session-build cache only (not the vintage tag): 1 = renames after fja's last row followed (107)
 FUND_VERSION = 1
 BENCHMARK = "SPY"
 EW_BENCHMARK = "RSP"  # Invesco S&P 500 Equal Weight ETF (tracking check)
@@ -199,6 +200,7 @@ def _build_key(settings: Settings, start: pd.Timestamp, end: pd.Timestamp | None
     blob = json.dumps(
         [
             BUILD_VERSION,
+            CACHE_REV,
             str(start.date()),
             str(end.date()) if end is not None else None,
             str(today.date()),
@@ -365,6 +367,13 @@ class _Builder:
         fja = us_membership.load_fja(net)
         cur, ch = us_membership.load_wiki(net)
         sp0, wiki_applied, wiki_warn = us_membership.patch_spells(fja, ch, self.today)
+        pairs = None
+        renamed: list[str] = []
+        open_now = set(sp0[sp0["end"].isna()]["ticker"].map(us_membership.dash))
+        if open_now - set(cur["sym"]) and set(cur["sym"]) - open_now:  # ticker change after fja's last row?
+            pairs = us_cik.sec_ticker_history(net, self.today)
+            sp0, renamed, rwarn = us_membership.follow_renames(sp0, cur, pairs, self.today)
+            wiki_warn = wiki_warn + rwarn
         ev0 = us_membership.removal_events(sp0, ch, self.W0)
         sp, manual, skipped = us_membership.apply_manual_patches(sp0)
         keep = set(zip(sp["ticker"], sp["end"], strict=False))
@@ -377,6 +386,7 @@ class _Builder:
         self.cov["membership_checks"] = checks | {
             "fja_last_row": str(fja.index[-1].date()),
             "wikipedia_patches": wiki_applied,
+            "renames_followed": renamed,
             "manual_patches": manual,
             "manual_patches_skipped": skipped,
         }
@@ -387,7 +397,7 @@ class _Builder:
         # CIK of ended spells (events)
         need = ev[ev["cik"].isna()]
         if len(need):
-            pairs = us_cik.sec_ticker_history(net, self.today)
+            pairs = pairs if pairs is not None else us_cik.sec_ticker_history(net, self.today)
             lookup = us_cik.cik_lookup_index(net)
             wd = us_cik.wikidata_ciks(net, need["link"].dropna().tolist())
             for i, r in need.iterrows():

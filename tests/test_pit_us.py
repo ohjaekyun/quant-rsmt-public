@@ -504,6 +504,48 @@ def test_membership_checks_raise_on_structural_break():
         )
 
 
+def test_follow_renames_only_for_the_same_sec_registrant():
+    """A ticker change after fja's last row has no Wikipedia add/remove row (PSKY -> SKYD, 2026-10): the open spell
+    is followed only when the SEC ticker history gives the old ticker the new ticker's CIK during the spell."""
+    ts = pd.Timestamp
+    now = ts("2026-11-15")
+    snaps = pd.DataFrame(
+        {"tickers": [frozenset({"AAA", "OLDT", "GONE", "REUSE"})]}, index=pd.DatetimeIndex(["2025-08-08"])
+    )
+    sp0 = us_membership.spells_from_snapshots(snaps)
+    cur = pd.DataFrame({"sym": ["AAA", "NEWT", "FRESH", "OTHER"], "cik": [1, 77, 88, 99]}).astype({"cik": "Int64"})
+    pairs = pd.DataFrame(
+        [
+            ("OLDT", 77, "Old Name Corp", ts("2025-08-19"), ts("2026-09-08")),
+            ("NEWT", 77, "New Name Corp", ts("2026-10-08"), ts("2026-11-13")),
+            ("GONE", 55, "Gone Corp", ts("2020-01-01"), ts("2026-09-08")),  # not in the current table at all
+            ("REUSE", 99, "Earlier Owner", ts("2017-08-28"), ts("2019-01-01")),  # pair ended before the spell
+            ("OTHER", 99, "Earlier Owner", ts("2019-02-01"), ts("2026-11-13")),
+        ],
+        columns=["ticker", "cik", "title", "first_seen", "last_seen"],
+    )
+    sp, applied, warnings = us_membership.follow_renames(sp0, cur, pairs, now)
+    assert applied == ["2026-10-08 OLDT -> NEWT (CIK 77)"] and not warnings
+    old, new = sp[sp["ticker"] == "OLDT"].iloc[0], sp[sp["ticker"] == "NEWT"].iloc[0]
+    assert old["end"] == new["start"] == ts("2026-10-08") and pd.isna(new["end"]) and new["patch"] == ""
+    assert sp[sp["ticker"].isin(["GONE", "REUSE"])]["end"].isna().all()  # no shared registrant: left alone
+    assert not {"FRESH", "OTHER"} & set(sp["ticker"])
+    no_rows = us_membership.parse_wiki_changes((FIX / "wiki_changes_small.html").read_bytes()).iloc[:0]
+    ev = us_membership.removal_events(sp, no_rows, ts("2018-01-01"))
+    assert ev.set_index("fja_ticker").loc["OLDT", ["rename_to", "cat"]].tolist() == ["NEWT", "renamed"]
+    # two current tickers of one registrant: ambiguous, not followed
+    cur2 = pd.concat([cur, pd.DataFrame({"sym": ["NEWT2"], "cik": [77]}).astype({"cik": "Int64"})], ignore_index=True)
+    sp2, applied2, warnings2 = us_membership.follow_renames(sp0, cur2, pairs, now)
+    assert not applied2 and len(warnings2) == 1 and sp2["end"].isna().all()
+    # nothing to do when the sets already agree, or without any SEC history
+    same = cur.assign(sym=["AAA", "OLDT", "GONE", "REUSE"])
+    assert us_membership.follow_renames(sp0, same, pairs, now)[1] == []
+    assert us_membership.follow_renames(sp0, cur, pairs.iloc[:0], now)[1] == []
+    # a change first seen after "today" (a rebuild as of an earlier day) is not applied
+    sp3, applied3, warnings3 = us_membership.follow_renames(sp0, cur, pairs, ts("2026-09-30"))
+    assert not applied3 and len(warnings3) == 1 and sp3["end"].isna().all()
+
+
 def test_manual_patches_split_add_drop_and_guards():
     def spell(t, s, e=None):
         return dict(ticker=t, start=pd.Timestamp(s), end=pd.Timestamp(e) if e else pd.NaT)

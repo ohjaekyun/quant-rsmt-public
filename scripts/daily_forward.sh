@@ -14,7 +14,7 @@ STAMP=$(date +%Y%m%d)
   .venv/bin/python scripts/v18_data.py ledger                    # US analyst estimates (docs/MODELING.md 51)
   .venv/bin/python scripts/v18_data.py fetch --what dart_extra   # resumes until complete (daily OpenDART quota)
   .venv/bin/python scripts/api_keys.py ledger --only Naver       # KR headline text -> cache (docs/MODELING.md 64)
-  for w in youtube kobis library koneps; do                     # 69: YouTube chart (forward) + keyed backfills (skip w/o key)
+  for w in youtube kobis library koneps nyt; do                 # 69/106: YouTube chart (forward) + keyed backfills (skip w/o key)
     .venv/bin/python scripts/v28_popular_data.py fetch --what "$w"
   done
   echo "== done $(date)"
